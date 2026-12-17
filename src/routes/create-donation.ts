@@ -3,6 +3,7 @@ import Stripe from "stripe";
 import dotenv from "dotenv";
 import { submitStripeDonationForm } from "../utilities/Hubspot";
 import { getClientIp, getCountryFromIp } from "../utilities/Geolocation";
+import { sendPlunkEvent } from "../utilities/Plunk";
 
 dotenv.config();
 
@@ -280,6 +281,26 @@ async function handleCreateDonation(
     console.log("Failed to create payment intent");
     return;
   }
+
+  // Not awaited so the redirect doesn't wait on Plunk; a donation.created that never follows marks the donation as abandoned.
+  void sendPlunkEvent({
+    event: "donation.started",
+    email,
+    contact: {
+      firstName: body.firstName,
+      language: body.locale?.toLowerCase(),
+    },
+    data: {
+      amount,
+      currency: "EUR",
+      recurring: frequency !== "oneTime",
+      campaign: utm.utm_campaign,
+      checkoutUrl: paymentIntent.url,
+      checkoutExpiresAt: new Date(paymentIntent.expires_at * 1000).toISOString(),
+    },
+    subscribed: !!body.newsletter,
+    idempotencyKey: paymentIntent.id,
+  });
 
   res.status(200).send(
     JSON.stringify({
