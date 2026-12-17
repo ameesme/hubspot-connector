@@ -32,6 +32,7 @@ interface FormData {
 
   agreeCheck: boolean;
   campaignName?: string;
+  utm?: Record<string, unknown>;
   locale?: string;
   clientId?: string;
   sessionId?: string;
@@ -62,6 +63,27 @@ function isFormDataValid(data: FormData): boolean {
   }
 
   return true;
+}
+
+const UTM_KEYS = [
+  "utm_source",
+  "utm_medium",
+  "utm_campaign",
+  "utm_term",
+  "utm_content",
+];
+
+// Stripe rejects metadata values over 500 characters, so a long tag must not fail the donation.
+function pickUtm(body: FormData): Record<string, string> {
+  const utm: Record<string, string> = {};
+  for (const key of UTM_KEYS) {
+    const value =
+      body.utm?.[key] ?? (key === "utm_campaign" ? body.campaignName : undefined);
+    if (typeof value === "string" && value.trim()) {
+      utm[key] = value.trim().slice(0, 500);
+    }
+  }
+  return utm;
 }
 
 const redirectUrlMap: Record<string, string> = {
@@ -115,6 +137,23 @@ async function handleCreateDonation(
     }
   }
 
+  const companyName = body.companyName?.trim() || null;
+  const { utm_campaign, ...utmTags } = pickUtm(body);
+  const customerMetadata = {
+    "company-url": body.companyURL || null,
+    "company-name": companyName,
+    "hubspot-integration": "true",
+    "ga4-client-id": body.clientId || null,
+    "ga4-session-id": body.sessionId || null,
+    // The checkbox is never posted, so the company name is the signal, as it is for HubSpot's donates_as_company.
+    "is-company": companyName ? "true" : "false",
+    newsletter: body.newsletter ? "true" : "false",
+    // Marks this form's answers, so the data-lake can tell them from the always-"false" is-company written before.
+    "form-submitted-at": new Date().toISOString(),
+    locale: body.locale || null,
+  };
+  const donationMetadata = { campaign_name: utm_campaign || "none", ...utmTags };
+
   // Check if customer already exists
   const existingCustomer = await stripe.customers.list({
     email,
@@ -137,14 +176,7 @@ async function handleCreateDonation(
           city: body.city,
           country: country,
         },
-        metadata: {
-          "company-url": body.companyURL || null,
-          "hubspot-integration": "true",
-          "ga4-client-id": body.clientId || null,
-          "ga4-session-id": body.sessionId || null,
-          "is-company": body.isCompany ? "true" : "false",
-          locale: body.locale || null,
-        },
+        metadata: customerMetadata,
       },
     );
   } else {
@@ -157,14 +189,7 @@ async function handleCreateDonation(
         city: body.city,
         country: country,
       },
-      metadata: {
-        "company-url": body.companyURL || null,
-        "hubspot-integration": "true",
-        "ga4-client-id": body.clientId || null,
-        "ga4-session-id": body.sessionId || null,
-        "is-company": body.isCompany ? "true" : "false",
-        locale: body.locale || null,
-      },
+      metadata: customerMetadata,
     });
   }
 
@@ -186,7 +211,7 @@ async function handleCreateDonation(
       address: body.address,
       city: body.city,
       country: country,
-      campaign_name: body.campaignName,
+      campaign_name: utm_campaign,
       locale: body.locale,
     });
   } catch (error) {
@@ -210,9 +235,7 @@ async function handleCreateDonation(
 
   const paymentIntentData = frequency === "oneTime" && {
     receipt_email: getReceipt ? email : undefined,
-    metadata: {
-      campaign_name: body.campaignName || "none",
-    },
+    metadata: donationMetadata,
   };
   const paymentIntent = await stripe.checkout.sessions.create({
     mode: frequency === "oneTime" ? "payment" : "subscription",
@@ -243,6 +266,9 @@ async function handleCreateDonation(
     ],
     metadata,
     payment_intent_data: paymentIntentData || undefined,
+    // Recurring charges carry no metadata of their own; the data-lake reads the subscription's.
+    subscription_data:
+      frequency === "oneTime" ? undefined : { metadata: donationMetadata },
     success_url: successUrl,
     cancel_url: "https://sheltersuit.com/donate",
   });
