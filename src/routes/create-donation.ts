@@ -138,7 +138,7 @@ async function handleCreateDonation(
   }
 
   const companyName = body.companyName?.trim() || null;
-  const { utm_campaign, ...utmTags } = pickUtm(body);
+  const utm = pickUtm(body);
   const customerMetadata = {
     "company-url": body.companyURL || null,
     "company-name": companyName,
@@ -152,7 +152,8 @@ async function handleCreateDonation(
     "form-submitted-at": new Date().toISOString(),
     locale: body.locale || null,
   };
-  const donationMetadata = { campaign_name: utm_campaign || "none", ...utmTags };
+  // campaign_name is the legacy key; readers should move to utm_campaign.
+  const donationMetadata = { campaign_name: utm.utm_campaign || "none", ...utm };
 
   // Check if customer already exists
   const existingCustomer = await stripe.customers.list({
@@ -211,7 +212,7 @@ async function handleCreateDonation(
       address: body.address,
       city: body.city,
       country: country,
-      campaign_name: utm_campaign,
+      campaign_name: utm.utm_campaign,
       locale: body.locale,
     });
   } catch (error) {
