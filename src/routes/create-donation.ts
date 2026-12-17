@@ -142,6 +142,7 @@ async function handleCreateDonation(
   const customerMetadata = {
     "company-url": body.companyURL || null,
     "company-name": companyName,
+    "first-name": body.firstName,
     "hubspot-integration": "true",
     "ga4-client-id": body.clientId || null,
     "ga4-session-id": body.sessionId || null,
