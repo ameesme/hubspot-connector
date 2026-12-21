@@ -21,6 +21,16 @@ interface PlunkEvent {
   idempotencyKey?: string;
 }
 
+// Plunk's own footer and unsubscribe page read `locale` and only know bare codes; our workflows branch on `language`.
+export function languageFields(
+  browserLocale?: string,
+): Record<string, PlunkValue> {
+  const language = browserLocale?.trim().toLowerCase();
+  if (!language) return {};
+  const code = language.split(/[-_]/)[0];
+  return { language, locale: ["nl", "de"].includes(code) ? code : "en" };
+}
+
 async function contactExists(email: string): Promise<boolean> {
   const response = await fetch(`${PLUNK_URL}/contacts/lookup`, {
     method: "POST",

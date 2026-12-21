@@ -2,7 +2,7 @@ import express from "express";
 import Stripe from "stripe";
 import dotenv from "dotenv";
 import { getClientIp, getCountryFromIp } from "../utilities/Geolocation";
-import { sendPlunkEvent } from "../utilities/Plunk";
+import { languageFields, sendPlunkEvent } from "../utilities/Plunk";
 
 dotenv.config();
 
@@ -263,7 +263,7 @@ async function handleCreateDonation(
     email,
     contact: {
       firstName: body.firstName,
-      language: body.locale?.toLowerCase(),
+      ...languageFields(body.locale),
     },
     data: {
       amount,

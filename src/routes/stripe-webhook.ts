@@ -2,7 +2,7 @@ import express from "express";
 import Stripe from "stripe";
 import dotenv from "dotenv";
 import { sendGA4Purchase } from "../utilities/GA4";
-import { sendPlunkEvent } from "../utilities/Plunk";
+import { languageFields, sendPlunkEvent } from "../utilities/Plunk";
 
 dotenv.config();
 
@@ -130,7 +130,7 @@ async function handleStripeWebhook(
       email: customerEmail,
       contact: {
         firstName: metadata["first-name"] || customer.name?.split(" ")[0],
-        language: metadata["locale"]?.toLowerCase(),
+        ...languageFields(metadata["locale"]),
         lifecycleStage: recurring
           ? "periodic"
           : donationNumber > 1
