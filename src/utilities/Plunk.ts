@@ -19,6 +19,7 @@ interface PlunkEvent {
   idempotencyKey?: string;
 }
 
+// Resolves to false only when trying again later could succeed.
 export async function sendPlunkEvent({
   event,
   email,
@@ -26,10 +27,10 @@ export async function sendPlunkEvent({
   data = {},
   subscribed,
   idempotencyKey,
-}: PlunkEvent): Promise<void> {
+}: PlunkEvent): Promise<boolean> {
   if (!PLUNK_PUBLIC_KEY) {
     console.log(`[PLUNK] PLUNK_PUBLIC_KEY not set, skipping ${event}`);
-    return;
+    return true;
   }
 
   const oneOff = Object.fromEntries(
@@ -56,12 +57,14 @@ export async function sendPlunkEvent({
 
     if (response.ok || response.status === 409) {
       console.log(`[PLUNK] ${event} sent for ${idempotencyKey ?? email}`);
-    } else {
-      console.error(
-        `[PLUNK] Failed to send ${event}: ${response.status} ${await response.text()}`,
-      );
+      return true;
     }
+    console.error(
+      `[PLUNK] Failed to send ${event}: ${response.status} ${await response.text()}`,
+    );
+    return response.status === 422;
   } catch (error) {
     console.error(`[PLUNK] Error sending ${event}:`, error);
+    return false;
   }
 }

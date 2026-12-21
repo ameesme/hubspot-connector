@@ -31,6 +31,22 @@ async function countDonations(invoice: Stripe.Invoice): Promise<number> {
   return earlier.length + 1;
 }
 
+async function hasActiveSubscription(customer: string): Promise<boolean> {
+  const subscriptions = await stripe.subscriptions.list({
+    customer,
+    status: "active",
+    limit: 1,
+  });
+  return subscriptions.data.length > 0;
+}
+
+// Before form-submitted-at existed, is-company was always "false" and only the company url told a company apart.
+function isCompany(metadata: Stripe.Metadata): boolean {
+  return metadata["form-submitted-at"]
+    ? metadata["is-company"] === "true"
+    : !!metadata["company-url"];
+}
+
 async function handleStripeWebhook(
   req: express.Request,
   res: express.Response,
@@ -110,8 +126,7 @@ async function handleStripeWebhook(
 
     const donationNumber = await countDonations(event.data.object);
 
-    await sendPlunkEvent({
-      event: "donation.created",
+    const donation = {
       email: customerEmail,
       contact: {
         firstName: metadata["first-name"] || customer.name?.split(" ")[0],
@@ -121,7 +136,9 @@ async function handleStripeWebhook(
           : donationNumber > 1
             ? "frequent"
             : "new",
-        isCompany: metadata["is-company"] === "true",
+        isMonthlyDonor: recurring || (await hasActiveSubscription(customer.id)),
+        isCompany: isCompany(metadata),
+        companyName: metadata["company-name"],
       },
       data: {
         amount: totalAmount / 100,
@@ -132,8 +149,20 @@ async function handleStripeWebhook(
           event.data.object.billing_reason === "subscription_create",
       },
       subscribed: metadata["newsletter"] === "true",
-      idempotencyKey: event.data.object.id,
-    });
+    };
+
+    // donation.created ends a running follow-up flow in Plunk, so donation.followup can only start a new one after it.
+    for (const name of ["donation.created", "donation.followup"]) {
+      const sent = await sendPlunkEvent({
+        ...donation,
+        event: name,
+        idempotencyKey: `${event.data.object.id}:${name}`,
+      });
+      if (!sent) {
+        res.status(500).send("Failed to reach Plunk");
+        return;
+      }
+    }
 
     // Send GA4 purchase event
     if (clientId) {
@@ -144,7 +173,7 @@ async function handleStripeWebhook(
         value: totalAmount / 100, // cents to euros
         currency,
         recurring,
-        isCompany: metadata["is-company"] === "true",
+        isCompany: isCompany(metadata),
         locale: metadata["locale"] || undefined,
       });
     }
