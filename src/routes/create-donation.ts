@@ -273,7 +273,7 @@ async function handleCreateDonation(
       checkoutUrl: paymentIntent.url,
       checkoutExpiresAt: new Date(paymentIntent.expires_at * 1000).toISOString(),
     },
-    subscribed: !!body.newsletter,
+    newsletter: { ticked: !!body.newsletter, askedNow: true },
     idempotencyKey: paymentIntent.id,
   });
 

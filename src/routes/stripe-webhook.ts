@@ -148,7 +148,10 @@ async function handleStripeWebhook(
         firstMonthly:
           event.data.object.billing_reason === "subscription_create",
       },
-      subscribed: metadata["newsletter"] === "true",
+      newsletter: {
+        ticked: metadata["newsletter"] === "true",
+        askedNow: false,
+      },
     };
 
     // donation.created ends a running follow-up flow in Plunk, so donation.followup can only start a new one after it.
