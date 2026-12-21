@@ -257,9 +257,9 @@ async function handleCreateDonation(
     return;
   }
 
-  // Not awaited so the redirect doesn't wait on Plunk; a donation.created that never follows marks the donation as abandoned.
+  // Not awaited so the redirect doesn't wait on Plunk; a donation.paid that never follows marks the donation as abandoned.
   void sendPlunkEvent({
-    event: "donation.started",
+    event: "checkout.started",
     email,
     contact: {
       firstName: body.firstName,

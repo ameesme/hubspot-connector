@@ -126,7 +126,8 @@ async function handleStripeWebhook(
 
     const donationNumber = await countDonations(event.data.object);
 
-    const donation = {
+    const sent = await sendPlunkEvent({
+      event: "donation.paid",
       email: customerEmail,
       contact: {
         firstName: metadata["first-name"] || customer.name?.split(" ")[0],
@@ -152,19 +153,11 @@ async function handleStripeWebhook(
         ticked: metadata["newsletter"] === "true",
         askedNow: false,
       },
-    };
-
-    // donation.created ends a running follow-up flow in Plunk, so donation.followup can only start a new one after it.
-    for (const name of ["donation.created", "donation.followup"]) {
-      const sent = await sendPlunkEvent({
-        ...donation,
-        event: name,
-        idempotencyKey: `${event.data.object.id}:${name}`,
-      });
-      if (!sent) {
-        res.status(500).send("Failed to reach Plunk");
-        return;
-      }
+      idempotencyKey: event.data.object.id,
+    });
+    if (!sent) {
+      res.status(500).send("Failed to reach Plunk");
+      return;
     }
 
     // Send GA4 purchase event
