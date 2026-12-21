@@ -155,8 +155,6 @@ async function handleStripeWebhook(
             recurring || (await hasActiveSubscription(customer.id)),
           isCompany: isCompany(metadata),
           companyName: metadata["company-name"],
-          // Plunk's activation series skips contacts that carry this field.
-          activationStarted: donor.hadHubspotActivation || undefined,
         },
         data: {
           amount: totalAmount / 100,
