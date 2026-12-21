@@ -11,11 +11,12 @@ export const stripe = new Stripe(process.env.STRIPE_SECRET_KEY ?? "", {
   typescript: true,
 });
 
-// ponytail: "frequent" means any earlier paid charge, checked against Stripe only; HubSpot's own rule for the stage is unconfirmed.
-async function lifecycleStage(
-  invoice: Stripe.Invoice,
-): Promise<"new" | "frequent" | "periodic"> {
-  if (invoice.subscription) return "periodic";
+export interface RawBodyRequest extends express.Request {
+  rawBody?: Buffer;
+}
+
+// ponytail: counts at most 100 earlier charges on this Stripe customer; paginate if an exact number ever matters.
+async function countDonations(invoice: Stripe.Invoice): Promise<number> {
   const charges = await stripe.charges.list({
     customer: invoice.customer as string,
     limit: 100,
@@ -24,28 +25,42 @@ async function lifecycleStage(
     typeof invoice.payment_intent === "string"
       ? invoice.payment_intent
       : invoice.payment_intent?.id;
-  const earlier = charges.data.some(
+  const earlier = charges.data.filter(
     (charge) => charge.paid && charge.payment_intent !== paymentIntent,
   );
-  return earlier ? "frequent" : "new";
+  return earlier.length + 1;
 }
 
 async function handleStripeWebhook(
   req: express.Request,
   res: express.Response,
 ): Promise<void> {
-  const eventType = req.body?.type;
-
-  if (!eventType) {
-    res.status(400).send("Invalid request body");
+  const secret = process.env.STRIPE_WEBHOOK_SECRET;
+  if (!secret) {
+    console.error("[WEBHOOK] STRIPE_WEBHOOK_SECRET not set, refusing event");
+    res.status(500).send("Webhook secret not configured");
     return;
   }
+
+  let event: Stripe.Event;
+  try {
+    event = stripe.webhooks.constructEvent(
+      (req as RawBodyRequest).rawBody ?? "",
+      req.headers["stripe-signature"] ?? "",
+      secret,
+    );
+  } catch (error) {
+    console.error(
+      `[WEBHOOK] Invalid Stripe signature: ${(error as Error).message.split("\n")[0]}`,
+    );
+    res.status(400).send("Invalid signature");
+    return;
+  }
+  const eventType = event.type;
 
   console.log(`[WEBHOOK] Received Stripe event "${eventType}"`);
 
   if (eventType === "invoice.paid") {
-    const event = req.body as Stripe.InvoicePaidEvent;
-
     console.log(
       `[WEBHOOK] Payment completed for session ${event.data.object.id}`,
     );
@@ -93,18 +108,28 @@ async function handleStripeWebhook(
       return;
     }
 
+    const donationNumber = await countDonations(event.data.object);
+
     await sendPlunkEvent({
       event: "donation.created",
       email: customerEmail,
       contact: {
         firstName: metadata["first-name"] || customer.name?.split(" ")[0],
         language: metadata["locale"]?.toLowerCase(),
-        lifecycleStage: await lifecycleStage(event.data.object),
+        lifecycleStage: recurring
+          ? "periodic"
+          : donationNumber > 1
+            ? "frequent"
+            : "new",
+        isCompany: metadata["is-company"] === "true",
       },
       data: {
         amount: totalAmount / 100,
         currency: currency.toUpperCase(),
         recurring,
+        donationNumber,
+        firstMonthly:
+          event.data.object.billing_reason === "subscription_create",
       },
       subscribed: metadata["newsletter"] === "true",
       idempotencyKey: event.data.object.id,
