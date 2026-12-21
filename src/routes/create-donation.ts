@@ -1,7 +1,6 @@
 import express from "express";
 import Stripe from "stripe";
 import dotenv from "dotenv";
-import { submitStripeDonationForm } from "../utilities/Hubspot";
 import { getClientIp, getCountryFromIp } from "../utilities/Geolocation";
 import { sendPlunkEvent } from "../utilities/Plunk";
 
@@ -199,30 +198,6 @@ async function handleCreateDonation(
   if (!stripeCustomer.id) {
     res.status(500).send("Failed to create Stripe customer");
     console.log("Failed to create Stripe customer");
-    return;
-  }
-
-  // Create Hubspot contact
-  try {
-    await submitStripeDonationForm({
-      email,
-      firstName: body.firstName,
-      lastName: body.lastName,
-      newsletter: body.newsletter,
-      companyName: body.companyName,
-      companyURL: body.companyURL,
-      address: body.address,
-      city: body.city,
-      country: country,
-      campaign_name: utm.utm_campaign,
-      locale: body.locale,
-    });
-  } catch (error) {
-    console.log(
-      `[HUBSPOT] Failed submitting form in Hubspot with email "${email}"`,
-    );
-    console.error(error);
-    res.status(500).send("Failed to submit form");
     return;
   }
 
