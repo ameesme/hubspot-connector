@@ -1,7 +1,9 @@
 import express from "express";
 import Stripe from "stripe";
 import dotenv from "dotenv";
+import { getDonor, keepInPlunk } from "../utilities/Donor";
 import { sendGA4Purchase } from "../utilities/GA4";
+import { submitStripePaymentReceipt } from "../utilities/Hubspot";
 import { languageFields, sendPlunkEvent } from "../utilities/Plunk";
 
 dotenv.config();
@@ -13,22 +15,6 @@ export const stripe = new Stripe(process.env.STRIPE_SECRET_KEY ?? "", {
 
 export interface RawBodyRequest extends express.Request {
   rawBody?: Buffer;
-}
-
-// ponytail: counts at most 100 earlier charges on this Stripe customer; paginate if an exact number ever matters.
-async function countDonations(invoice: Stripe.Invoice): Promise<number> {
-  const charges = await stripe.charges.list({
-    customer: invoice.customer as string,
-    limit: 100,
-  });
-  const paymentIntent =
-    typeof invoice.payment_intent === "string"
-      ? invoice.payment_intent
-      : invoice.payment_intent?.id;
-  const earlier = charges.data.filter(
-    (charge) => charge.paid && charge.payment_intent !== paymentIntent,
-  );
-  return earlier.length + 1;
 }
 
 async function hasActiveSubscription(customer: string): Promise<boolean> {
@@ -76,25 +62,30 @@ async function handleStripeWebhook(
 
   console.log(`[WEBHOOK] Received Stripe event "${eventType}"`);
 
-  if (eventType === "invoice.paid") {
+  if (
+    eventType === "invoice.paid" ||
+    eventType === "invoice.payment_failed"
+  ) {
+    const invoice = event.data.object;
+    const paid = eventType === "invoice.paid";
     console.log(
-      `[WEBHOOK] Payment completed for session ${event.data.object.id}`,
+      `[WEBHOOK] Payment ${paid ? "completed" : "failed"} for invoice ${invoice.id}`,
     );
-    const totalAmount = event.data.object.amount_paid;
-    const currency = event.data.object.currency;
-    const recurring = !!event.data.object.subscription;
+    const totalAmount = paid ? invoice.amount_paid : 0;
+    const currency = invoice.currency;
+    const recurring = !!invoice.subscription;
 
     // Get Stripe Customer
     const customer = await stripe.customers.retrieve(
-      event.data.object.customer as string,
+      invoice.customer as string,
     );
 
     const customerEmail =
-      event.data.object.customer_email || (customer as Stripe.Customer).email;
+      invoice.customer_email || (customer as Stripe.Customer).email;
 
     if (
       !customerEmail ||
-      !totalAmount ||
+      (paid && !totalAmount) ||
       !currency ||
       typeof recurring !== "boolean"
     ) {
@@ -124,48 +115,75 @@ async function handleStripeWebhook(
       return;
     }
 
-    const donationNumber = await countDonations(event.data.object);
-
-    const sent = await sendPlunkEvent({
-      event: "donation.paid",
-      email: customerEmail,
-      contact: {
-        firstName: metadata["first-name"] || customer.name?.split(" ")[0],
-        ...languageFields(metadata["locale"]),
-        lifecycleStage: recurring
-          ? "periodic"
-          : donationNumber > 1
-            ? "frequent"
-            : "new",
-        isMonthlyDonor: recurring || (await hasActiveSubscription(customer.id)),
-        isCompany: isCompany(metadata),
-        companyName: metadata["company-name"],
-      },
-      data: {
-        amount: totalAmount / 100,
-        currency: currency.toUpperCase(),
-        recurring,
-        donationNumber,
-        firstMonthly:
-          event.data.object.billing_reason === "subscription_create",
-      },
-      newsletter: {
-        ticked: metadata["newsletter"] === "true",
-        askedNow: false,
-      },
-      idempotencyKey: event.data.object.id,
+    const donor = await getDonor(stripe, customerEmail, {
+      customer,
+      paymentIntent:
+        typeof invoice.payment_intent === "string"
+          ? invoice.payment_intent
+          : invoice.payment_intent?.id,
     });
-    if (!sent) {
-      res.status(500).send("Failed to reach Plunk");
-      return;
+    console.log(`[WEBHOOK] ${invoice.id} goes to ${donor.mailSystem}`);
+
+    if (donor.mailSystem === "hubspot") {
+      try {
+        await submitStripePaymentReceipt({
+          email: customerEmail,
+          amountInCents: totalAmount,
+          currency,
+          recurring,
+          companyURL: metadata["company-url"],
+          payment_status: paid ? "Yes" : "No",
+        });
+      } catch (error) {
+        console.error("[HUBSPOT] Failed to submit payment receipt:", error);
+        res.status(500).send("Failed to reach HubSpot");
+        return;
+      }
+    } else if (paid) {
+      const sent = await sendPlunkEvent({
+        event: "donation.paid",
+        email: customerEmail,
+        contact: {
+          firstName: metadata["first-name"] || customer.name?.split(" ")[0],
+          ...languageFields(metadata["locale"]),
+          lifecycleStage: recurring
+            ? "periodic"
+            : donor.donationNumber > 1
+              ? "frequent"
+              : "new",
+          isMonthlyDonor:
+            recurring || (await hasActiveSubscription(customer.id)),
+          isCompany: isCompany(metadata),
+          companyName: metadata["company-name"],
+          // Plunk's activation series skips contacts that carry this field.
+          activationStarted: donor.hadHubspotActivation || undefined,
+        },
+        data: {
+          amount: totalAmount / 100,
+          currency: currency.toUpperCase(),
+          recurring,
+          donationNumber: donor.donationNumber,
+          firstMonthly: invoice.billing_reason === "subscription_create",
+        },
+        newsletter: {
+          ticked: metadata["newsletter"] === "true",
+          askedNow: false,
+        },
+        idempotencyKey: invoice.id,
+      });
+      if (!sent) {
+        res.status(500).send("Failed to reach Plunk");
+        return;
+      }
+      await keepInPlunk(stripe, customer.id);
     }
 
     // Send GA4 purchase event
-    if (clientId) {
+    if (paid && clientId) {
       await sendGA4Purchase({
         clientId,
         sessionId: sessionId || undefined,
-        transactionId: event.data.object.id,
+        transactionId: invoice.id,
         value: totalAmount / 100, // cents to euros
         currency,
         recurring,

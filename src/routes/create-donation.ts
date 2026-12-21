@@ -2,6 +2,8 @@ import express from "express";
 import Stripe from "stripe";
 import dotenv from "dotenv";
 import { getClientIp, getCountryFromIp } from "../utilities/Geolocation";
+import { getDonor } from "../utilities/Donor";
+import { submitStripeDonationForm } from "../utilities/Hubspot";
 import { languageFields, sendPlunkEvent } from "../utilities/Plunk";
 
 dotenv.config();
@@ -257,25 +259,54 @@ async function handleCreateDonation(
     return;
   }
 
-  // Not awaited so the redirect doesn't wait on Plunk; a donation.paid that never follows marks the donation as abandoned.
-  void sendPlunkEvent({
-    event: "checkout.started",
-    email,
-    contact: {
-      firstName: body.firstName,
-      ...languageFields(body.locale),
-    },
-    data: {
-      amount,
-      currency: "EUR",
-      recurring: frequency !== "oneTime",
-      campaign: utm.utm_campaign,
-      checkoutUrl: paymentIntent.url,
-      checkoutExpiresAt: new Date(paymentIntent.expires_at * 1000).toISOString(),
-    },
-    newsletter: { ticked: !!body.newsletter, askedNow: true },
-    idempotencyKey: paymentIntent.id,
-  });
+  const checkoutUrl = paymentIntent.url;
+  const notifyMailSystem = async () => {
+    const { mailSystem } = await getDonor(stripe, email);
+
+    // HubSpot still sends every newsletter, so it needs the sign-ups of Plunk donors too.
+    if (mailSystem === "hubspot" || body.newsletter) {
+      await submitStripeDonationForm({
+        email,
+        firstName: body.firstName,
+        lastName: body.lastName,
+        newsletter: body.newsletter,
+        companyName: body.companyName,
+        companyURL: body.companyURL,
+        address: body.address,
+        city: body.city,
+        country,
+        campaign_name: utm.utm_campaign,
+        locale: body.locale,
+      }).catch((error) =>
+        console.error("[HUBSPOT] Failed to submit donation form:", error),
+      );
+    }
+    if (mailSystem === "hubspot") return;
+
+    // A donation.paid that never follows marks the donation as abandoned.
+    await sendPlunkEvent({
+      event: "checkout.started",
+      email,
+      contact: {
+        firstName: body.firstName,
+        ...languageFields(body.locale),
+      },
+      data: {
+        amount,
+        currency: "EUR",
+        recurring: frequency !== "oneTime",
+        campaign: utm.utm_campaign,
+        checkoutUrl,
+        checkoutExpiresAt: new Date(paymentIntent.expires_at * 1000).toISOString(),
+      },
+      newsletter: { ticked: !!body.newsletter, askedNow: true },
+      idempotencyKey: paymentIntent.id,
+    });
+  };
+  // Not awaited, so a slow or broken mail system never holds up a donation.
+  notifyMailSystem().catch((error) =>
+    console.error("[DONATION] Failed to notify mail system:", error),
+  );
 
   res.status(200).send(
     JSON.stringify({
