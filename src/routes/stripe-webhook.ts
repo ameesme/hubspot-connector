@@ -1,7 +1,7 @@
 import express from "express";
 import Stripe from "stripe";
 import dotenv from "dotenv";
-import { getDonor, keepInPlunk } from "../utilities/Donor";
+import { getDonor } from "../utilities/Donor";
 import { sendGA4Purchase } from "../utilities/GA4";
 import { submitStripePaymentReceipt } from "../utilities/Hubspot";
 import { languageFields, sendPlunkEvent } from "../utilities/Plunk";
@@ -15,15 +15,6 @@ export const stripe = new Stripe(process.env.STRIPE_SECRET_KEY ?? "", {
 
 export interface RawBodyRequest extends express.Request {
   rawBody?: Buffer;
-}
-
-async function hasActiveSubscription(customer: string): Promise<boolean> {
-  const subscriptions = await stripe.subscriptions.list({
-    customer,
-    status: "active",
-    limit: 1,
-  });
-  return subscriptions.data.length > 0;
 }
 
 // Before form-submitted-at existed, is-company was always "false" and only the company url told a company apart.
@@ -62,10 +53,7 @@ async function handleStripeWebhook(
 
   console.log(`[WEBHOOK] Received Stripe event "${eventType}"`);
 
-  if (
-    eventType === "invoice.paid" ||
-    eventType === "invoice.payment_failed"
-  ) {
+  if (eventType === "invoice.paid" || eventType === "invoice.payment_failed") {
     const invoice = event.data.object;
     const paid = eventType === "invoice.paid";
     console.log(
@@ -116,11 +104,12 @@ async function handleStripeWebhook(
     }
 
     const donor = await getDonor(stripe, customerEmail, {
-      customer,
-      paymentIntent:
+      source: "stripe",
+      id:
         typeof invoice.payment_intent === "string"
           ? invoice.payment_intent
           : invoice.payment_intent?.id,
+      recurring,
     });
     console.log(`[WEBHOOK] ${invoice.id} goes to ${donor.mailSystem}`);
 
@@ -151,8 +140,7 @@ async function handleStripeWebhook(
             : donor.donationNumber > 1
               ? "frequent"
               : "new",
-          isMonthlyDonor:
-            recurring || (await hasActiveSubscription(customer.id)),
+          isMonthlyDonor: donor.isMonthlyDonor,
           isCompany: isCompany(metadata),
           companyName: metadata["company-name"],
         },
@@ -162,6 +150,7 @@ async function handleStripeWebhook(
           recurring,
           donationNumber: donor.donationNumber,
           firstMonthly: invoice.billing_reason === "subscription_create",
+          source: "website",
         },
         newsletter: {
           ticked: metadata["newsletter"] === "true",
@@ -173,7 +162,6 @@ async function handleStripeWebhook(
         res.status(500).send("Failed to reach Plunk");
         return;
       }
-      await keepInPlunk(stripe, customer.id);
     }
 
     // Send GA4 purchase event
