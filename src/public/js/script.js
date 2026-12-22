@@ -186,6 +186,7 @@ $(document).ready(function () {
     const jsonData = Object.fromEntries(formData);
     const urlParams = new URLSearchParams(window.location.search);
     const campaignName = urlParams.get("utm_campaign");
+    const utm = Object.fromEntries([...urlParams].filter(([key]) => key.startsWith("utm_")));
 
     // Capture GA4 client_id and session_id
     let clientId = null;
@@ -225,6 +226,7 @@ $(document).ready(function () {
         clientId,
         sessionId,
         campaignName,
+        utm,
         locale: window.navigator
           ? window.navigator.language || window.navigator.userLanguage
           : undefined,

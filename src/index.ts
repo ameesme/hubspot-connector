@@ -4,7 +4,7 @@ import dotenv from "dotenv";
 import path from "path";
 
 import handleKentaaWebhook from "./routes/kentaa-webhook";
-import handleStripeWebhook from "./routes/stripe-webhook";
+import handleStripeWebhook, { RawBodyRequest } from "./routes/stripe-webhook";
 import handleCreateDonation from "./routes/create-donation";
 import Origins from "./middleware/origins";
 
@@ -38,7 +38,14 @@ if (!process.env.STRIPE_SECRET_KEY) {
 }
 
 const app = express();
-app.use(bodyParser.json());
+app.use(
+  bodyParser.json({
+    // Stripe signs the exact bytes, so the parsed body can't be verified.
+    verify: (req, _res, buffer) => {
+      (req as RawBodyRequest).rawBody = buffer;
+    },
+  }),
+);
 app.use(Origins);
 
 app.get("/webhook", async (req, res) => {

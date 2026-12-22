@@ -1,5 +1,10 @@
 import express from "express";
-import { submitKentaaDonationForm } from "../utilities/Hubspot";
+import { isHubspotDonor } from "../utilities/Donor";
+import {
+  submitKentaaDonationForm,
+  submitStripeDonationForm,
+} from "../utilities/Hubspot";
+import { stripe } from "./stripe-webhook";
 import {
   Donation,
   getApiKeyForSite,
@@ -63,6 +68,35 @@ async function handleKentaaWebhook(
     );
 
     res.status(200).send("Skipped: donation details are incomplete");
+    return;
+  }
+
+  let hubspot: boolean;
+  try {
+    hubspot = await isHubspotDonor(stripe, donation.email, {
+      source: "iraiser",
+      id: String(donation.id),
+    });
+  } catch (error) {
+    console.error("[DONOR] Failed to look up donor:", error);
+    res.status(500).send("Failed to look up donor");
+    return;
+  }
+
+  // New donors get their mails from Plunk, sent by the data server; HubSpot only hears about a newsletter sign-up.
+  if (!hubspot) {
+    if (donation.newsletter && donation.payment_status === "paid") {
+      await submitStripeDonationForm({
+        email: donation.email,
+        firstName: donation.first_name,
+        lastName: donation.last_name,
+        newsletter: true,
+        locale: donation.locale,
+      }).catch((error) =>
+        console.error("[HUBSPOT] Failed to submit newsletter sign-up:", error),
+      );
+    }
+    res.status(200).send();
     return;
   }
 

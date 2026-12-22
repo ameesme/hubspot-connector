@@ -1,8 +1,9 @@
 import express from "express";
 import Stripe from "stripe";
 import dotenv from "dotenv";
-import { submitStripeDonationForm } from "../utilities/Hubspot";
 import { getClientIp, getCountryFromIp } from "../utilities/Geolocation";
+import { isHubspotDonor } from "../utilities/Donor";
+import { submitStripeDonationForm } from "../utilities/Hubspot";
 
 dotenv.config();
 
@@ -32,6 +33,7 @@ interface FormData {
 
   agreeCheck: boolean;
   campaignName?: string;
+  utm?: Record<string, unknown>;
   locale?: string;
   clientId?: string;
   sessionId?: string;
@@ -62,6 +64,28 @@ function isFormDataValid(data: FormData): boolean {
   }
 
   return true;
+}
+
+const UTM_KEYS = [
+  "utm_source",
+  "utm_medium",
+  "utm_campaign",
+  "utm_term",
+  "utm_content",
+];
+
+// Stripe rejects metadata values over 500 characters, so a long tag must not fail the donation.
+function pickUtm(body: FormData): Record<string, string> {
+  const utm: Record<string, string> = {};
+  for (const key of UTM_KEYS) {
+    const value =
+      body.utm?.[key] ??
+      (key === "utm_campaign" ? body.campaignName : undefined);
+    if (typeof value === "string" && value.trim()) {
+      utm[key] = value.trim().slice(0, 500);
+    }
+  }
+  return utm;
 }
 
 const redirectUrlMap: Record<string, string> = {
@@ -115,6 +139,28 @@ async function handleCreateDonation(
     }
   }
 
+  const companyName = body.companyName?.trim() || null;
+  const utm = pickUtm(body);
+  const customerMetadata = {
+    "company-url": body.companyURL || null,
+    "company-name": companyName,
+    "first-name": body.firstName,
+    "hubspot-integration": "true",
+    "ga4-client-id": body.clientId || null,
+    "ga4-session-id": body.sessionId || null,
+    // The checkbox is never posted, so the company name is the signal, as it is for HubSpot's donates_as_company.
+    "is-company": companyName ? "true" : "false",
+    newsletter: body.newsletter ? "true" : "false",
+    // Marks this form's answers, so the data-lake can tell them from the always-"false" is-company written before.
+    "form-submitted-at": new Date().toISOString(),
+    locale: body.locale || null,
+  };
+  // campaign_name is the legacy key; readers should move to utm_campaign.
+  const donationMetadata = {
+    campaign_name: utm.utm_campaign || "none",
+    ...utm,
+  };
+
   // Check if customer already exists
   const existingCustomer = await stripe.customers.list({
     email,
@@ -137,14 +183,7 @@ async function handleCreateDonation(
           city: body.city,
           country: country,
         },
-        metadata: {
-          "company-url": body.companyURL || null,
-          "hubspot-integration": "true",
-          "ga4-client-id": body.clientId || null,
-          "ga4-session-id": body.sessionId || null,
-          "is-company": body.isCompany ? "true" : "false",
-          locale: body.locale || null,
-        },
+        metadata: customerMetadata,
       },
     );
   } else {
@@ -157,44 +196,13 @@ async function handleCreateDonation(
         city: body.city,
         country: country,
       },
-      metadata: {
-        "company-url": body.companyURL || null,
-        "hubspot-integration": "true",
-        "ga4-client-id": body.clientId || null,
-        "ga4-session-id": body.sessionId || null,
-        "is-company": body.isCompany ? "true" : "false",
-        locale: body.locale || null,
-      },
+      metadata: customerMetadata,
     });
   }
 
   if (!stripeCustomer.id) {
     res.status(500).send("Failed to create Stripe customer");
     console.log("Failed to create Stripe customer");
-    return;
-  }
-
-  // Create Hubspot contact
-  try {
-    await submitStripeDonationForm({
-      email,
-      firstName: body.firstName,
-      lastName: body.lastName,
-      newsletter: body.newsletter,
-      companyName: body.companyName,
-      companyURL: body.companyURL,
-      address: body.address,
-      city: body.city,
-      country: country,
-      campaign_name: body.campaignName,
-      locale: body.locale,
-    });
-  } catch (error) {
-    console.log(
-      `[HUBSPOT] Failed submitting form in Hubspot with email "${email}"`,
-    );
-    console.error(error);
-    res.status(500).send("Failed to submit form");
     return;
   }
 
@@ -210,9 +218,7 @@ async function handleCreateDonation(
 
   const paymentIntentData = frequency === "oneTime" && {
     receipt_email: getReceipt ? email : undefined,
-    metadata: {
-      campaign_name: body.campaignName || "none",
-    },
+    metadata: donationMetadata,
   };
   const paymentIntent = await stripe.checkout.sessions.create({
     mode: frequency === "oneTime" ? "payment" : "subscription",
@@ -243,6 +249,9 @@ async function handleCreateDonation(
     ],
     metadata,
     payment_intent_data: paymentIntentData || undefined,
+    // Recurring charges carry no metadata of their own; the data-lake reads the subscription's.
+    subscription_data:
+      frequency === "oneTime" ? undefined : { metadata: donationMetadata },
     success_url: successUrl,
     cancel_url: "https://sheltersuit.com/donate",
   });
@@ -252,6 +261,29 @@ async function handleCreateDonation(
     console.log("Failed to create payment intent");
     return;
   }
+
+  // HubSpot still sends the newsletters, so it gets new donors' sign-ups too; this form starts no donor mails.
+  const notifyHubspot = async () => {
+    const hubspot = await isHubspotDonor(stripe, email).catch(() => true);
+    if (!hubspot && !body.newsletter) return;
+    await submitStripeDonationForm({
+      email,
+      firstName: body.firstName,
+      lastName: body.lastName,
+      newsletter: body.newsletter,
+      companyName: body.companyName,
+      companyURL: body.companyURL,
+      address: body.address,
+      city: body.city,
+      country,
+      campaign_name: utm.utm_campaign,
+      locale: body.locale,
+    });
+  };
+  // Not awaited, so HubSpot never holds up a donation.
+  notifyHubspot().catch((error) =>
+    console.error("[HUBSPOT] Failed to submit donation form:", error),
+  );
 
   res.status(200).send(
     JSON.stringify({
