@@ -1,10 +1,9 @@
 import express from "express";
 import Stripe from "stripe";
 import dotenv from "dotenv";
-import { getDonor } from "../utilities/Donor";
+import { isHubspotDonor } from "../utilities/Donor";
 import { sendGA4Purchase } from "../utilities/GA4";
 import { submitStripePaymentReceipt } from "../utilities/Hubspot";
-import { languageFields, sendPlunkEvent } from "../utilities/Plunk";
 
 dotenv.config();
 
@@ -103,17 +102,26 @@ async function handleStripeWebhook(
       return;
     }
 
-    const donor = await getDonor(stripe, customerEmail, {
-      source: "stripe",
-      id:
-        typeof invoice.payment_intent === "string"
-          ? invoice.payment_intent
-          : invoice.payment_intent?.id,
-      recurring,
-    });
-    console.log(`[WEBHOOK] ${invoice.id} goes to ${donor.mailSystem}`);
+    // New donors get their mails from Plunk, which the data server tells about this payment.
+    let hubspot: boolean;
+    try {
+      hubspot = await isHubspotDonor(stripe, customerEmail, {
+        source: "stripe",
+        id:
+          typeof invoice.payment_intent === "string"
+            ? invoice.payment_intent
+            : invoice.payment_intent?.id,
+      });
+    } catch (error) {
+      console.error("[DONOR] Failed to look up donor:", error);
+      res.status(500).send("Failed to look up donor");
+      return;
+    }
+    console.log(
+      `[WEBHOOK] ${invoice.id} is for a ${hubspot ? "HubSpot" : "Plunk"} donor`,
+    );
 
-    if (donor.mailSystem === "hubspot") {
+    if (hubspot) {
       try {
         await submitStripePaymentReceipt({
           email: customerEmail,
@@ -126,40 +134,6 @@ async function handleStripeWebhook(
       } catch (error) {
         console.error("[HUBSPOT] Failed to submit payment receipt:", error);
         res.status(500).send("Failed to reach HubSpot");
-        return;
-      }
-    } else if (paid) {
-      const sent = await sendPlunkEvent({
-        event: "donation.paid",
-        email: customerEmail,
-        contact: {
-          firstName: metadata["first-name"] || customer.name?.split(" ")[0],
-          ...languageFields(metadata["locale"]),
-          lifecycleStage: recurring
-            ? "periodic"
-            : donor.donationNumber > 1
-              ? "frequent"
-              : "new",
-          isMonthlyDonor: donor.isMonthlyDonor,
-          isCompany: isCompany(metadata),
-          companyName: metadata["company-name"],
-        },
-        data: {
-          amount: totalAmount / 100,
-          currency: currency.toUpperCase(),
-          recurring,
-          donationNumber: donor.donationNumber,
-          firstMonthly: invoice.billing_reason === "subscription_create",
-          source: "website",
-        },
-        newsletter: {
-          ticked: metadata["newsletter"] === "true",
-          askedNow: false,
-        },
-        idempotencyKey: invoice.id,
-      });
-      if (!sent) {
-        res.status(500).send("Failed to reach Plunk");
         return;
       }
     }

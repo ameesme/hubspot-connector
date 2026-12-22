@@ -2,9 +2,8 @@ import express from "express";
 import Stripe from "stripe";
 import dotenv from "dotenv";
 import { getClientIp, getCountryFromIp } from "../utilities/Geolocation";
-import { getDonor } from "../utilities/Donor";
+import { isHubspotDonor } from "../utilities/Donor";
 import { submitStripeDonationForm } from "../utilities/Hubspot";
-import { languageFields, sendPlunkEvent } from "../utilities/Plunk";
 
 dotenv.config();
 
@@ -80,7 +79,8 @@ function pickUtm(body: FormData): Record<string, string> {
   const utm: Record<string, string> = {};
   for (const key of UTM_KEYS) {
     const value =
-      body.utm?.[key] ?? (key === "utm_campaign" ? body.campaignName : undefined);
+      body.utm?.[key] ??
+      (key === "utm_campaign" ? body.campaignName : undefined);
     if (typeof value === "string" && value.trim()) {
       utm[key] = value.trim().slice(0, 500);
     }
@@ -156,7 +156,10 @@ async function handleCreateDonation(
     locale: body.locale || null,
   };
   // campaign_name is the legacy key; readers should move to utm_campaign.
-  const donationMetadata = { campaign_name: utm.utm_campaign || "none", ...utm };
+  const donationMetadata = {
+    campaign_name: utm.utm_campaign || "none",
+    ...utm,
+  };
 
   // Check if customer already exists
   const existingCustomer = await stripe.customers.list({
@@ -259,53 +262,27 @@ async function handleCreateDonation(
     return;
   }
 
-  const checkoutUrl = paymentIntent.url;
-  const notifyMailSystem = async () => {
-    const { mailSystem } = await getDonor(stripe, email);
-
-    // HubSpot still sends every newsletter, so it needs the sign-ups of Plunk donors too.
-    if (mailSystem === "hubspot" || body.newsletter) {
-      await submitStripeDonationForm({
-        email,
-        firstName: body.firstName,
-        lastName: body.lastName,
-        newsletter: body.newsletter,
-        companyName: body.companyName,
-        companyURL: body.companyURL,
-        address: body.address,
-        city: body.city,
-        country,
-        campaign_name: utm.utm_campaign,
-        locale: body.locale,
-      }).catch((error) =>
-        console.error("[HUBSPOT] Failed to submit donation form:", error),
-      );
-    }
-    if (mailSystem === "hubspot") return;
-
-    // A donation.paid that never follows marks the donation as abandoned.
-    await sendPlunkEvent({
-      event: "checkout.started",
+  // HubSpot still sends the newsletters, so it gets new donors' sign-ups too; this form starts no donor mails.
+  const notifyHubspot = async () => {
+    const hubspot = await isHubspotDonor(stripe, email).catch(() => true);
+    if (!hubspot && !body.newsletter) return;
+    await submitStripeDonationForm({
       email,
-      contact: {
-        firstName: body.firstName,
-        ...languageFields(body.locale),
-      },
-      data: {
-        amount,
-        currency: "EUR",
-        recurring: frequency !== "oneTime",
-        campaign: utm.utm_campaign,
-        checkoutUrl,
-        checkoutExpiresAt: new Date(paymentIntent.expires_at * 1000).toISOString(),
-      },
-      newsletter: { ticked: !!body.newsletter, askedNow: true },
-      idempotencyKey: paymentIntent.id,
+      firstName: body.firstName,
+      lastName: body.lastName,
+      newsletter: body.newsletter,
+      companyName: body.companyName,
+      companyURL: body.companyURL,
+      address: body.address,
+      city: body.city,
+      country,
+      campaign_name: utm.utm_campaign,
+      locale: body.locale,
     });
   };
-  // Not awaited, so a slow or broken mail system never holds up a donation.
-  notifyMailSystem().catch((error) =>
-    console.error("[DONATION] Failed to notify mail system:", error),
+  // Not awaited, so HubSpot never holds up a donation.
+  notifyHubspot().catch((error) =>
+    console.error("[HUBSPOT] Failed to submit donation form:", error),
   );
 
   res.status(200).send(

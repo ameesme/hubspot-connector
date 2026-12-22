@@ -1,131 +1,83 @@
 import Stripe from "stripe";
+import { getApiKeyForSite } from "./Kentaa";
 
-export interface Donor {
-  mailSystem: "plunk" | "hubspot";
-  donationNumber: number;
-  isMonthlyDonor: boolean;
-}
-
-interface Gift {
-  id: string;
-  at: number;
-}
+const IRAISER_SITES = [4038, 4555];
+const COUNTED = ["paid", "refunded", "chargedback"];
 
 // The gift being handled now, so it is never counted as an earlier one.
 export interface CurrentGift {
   source: "stripe" | "iraiser";
   id?: string;
-  recurring: boolean;
 }
 
-async function lakeHistory(
-  email: string,
-): Promise<{ gifts: Gift[]; monthly: boolean }> {
-  const response = await fetch(`${process.env.DONOR_LOOKUP_URL}/history`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${process.env.DONOR_LOOKUP_TOKEN}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ email }),
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!response.ok) throw new Error(`Donor lookup: ${response.status}`);
-  const body = (await response.json()) as {
-    gifts: { id: string; at: string }[];
-    monthly: boolean;
-  };
-  return {
-    gifts: body.gifts.map(({ id, at }) => ({ id, at: Date.parse(at) })),
-    monthly: body.monthly,
-  };
-}
-
-// The data-lake refreshes hourly, so the last hour of website gifts comes from Stripe itself.
-async function stripeHistory(
+async function stripeGifts(
   stripe: Stripe,
   email: string,
-): Promise<{ gifts: (Gift & { paymentIntent?: string })[]; monthly: boolean }> {
+  current?: CurrentGift,
+) {
   const { data: customers } = await stripe.customers.list({
     email,
     limit: 100,
   });
-  // ponytail: reads at most 100 charges per Stripe customer; paginate if an exact donationNumber ever matters.
-  const [charges, subscriptions] = await Promise.all([
-    Promise.all(
-      customers.map(({ id }) =>
-        stripe.charges.list({ customer: id, limit: 100 }),
-      ),
+  // ponytail: reads at most 100 charges per Stripe customer, enough to find the oldest of any real donor.
+  const lists = await Promise.all(
+    customers.map(({ id }) =>
+      stripe.charges.list({ customer: id, limit: 100 }),
     ),
-    Promise.all(
-      customers.map(({ id }) =>
-        stripe.subscriptions.list({ customer: id, status: "active", limit: 1 }),
-      ),
-    ),
-  ]);
-  return {
-    gifts: charges
-      .flatMap(({ data }) => data)
-      .filter((charge) => charge.paid)
-      .map((charge) => ({
-        id: charge.id,
-        at: charge.created * 1000,
-        paymentIntent:
-          typeof charge.payment_intent === "string"
-            ? charge.payment_intent
-            : charge.payment_intent?.id,
-      })),
-    monthly: subscriptions.some(({ data }) => data.length > 0),
-  };
+  );
+  return lists
+    .flatMap(({ data }) => data)
+    .filter(
+      (charge) =>
+        charge.paid &&
+        !(current?.source === "stripe" && charge.payment_intent === current.id),
+    )
+    .map((charge) => charge.created * 1000);
 }
 
-// Donors whose first gift, on any channel, came before PLUNK_GO_LIVE stay in HubSpot; without that date everyone does.
-export async function getDonor(
+async function iraiserGifts(email: string, current?: CurrentGift) {
+  const lists = await Promise.all(
+    IRAISER_SITES.map(async (site) => {
+      const url = `https://api.kentaa.nl/v1/donations?${new URLSearchParams({ email, per_page: "100" })}`;
+      const response = await fetch(url, {
+        headers: { "X-Api-Key": getApiKeyForSite(site) },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok)
+        throw new Error(`iRaiser donations: ${response.status}`);
+      const body = (await response.json()) as {
+        donations: { id: number; created_at: string; payment_status: string }[];
+      };
+      return body.donations;
+    }),
+  );
+  return lists
+    .flat()
+    .filter(
+      (d) =>
+        COUNTED.includes(d.payment_status) &&
+        !(current?.source === "iraiser" && String(d.id) === current.id),
+    )
+    .map((d) => Date.parse(d.created_at));
+}
+
+// The same rule as the data server's plunk_events.py: a donor whose first gift, on any channel, came before PLUNK_GO_LIVE stays in HubSpot.
+export async function isHubspotDonor(
   stripe: Stripe,
   email: string,
   current?: CurrentGift,
-): Promise<Donor> {
+): Promise<boolean> {
   const goLive = Date.parse(process.env.PLUNK_GO_LIVE ?? "");
-  const live = await stripeHistory(stripe, email);
-
-  let lake: Awaited<ReturnType<typeof lakeHistory>>;
-  try {
-    lake = await lakeHistory(email);
-  } catch (error) {
-    console.error(
-      "[DONOR] History lookup failed, keeping donor in HubSpot:",
-      error,
-    );
-    return {
-      mailSystem: "hubspot",
-      donationNumber: live.gifts.length + 1,
-      isMonthlyDonor: !!current?.recurring || live.monthly,
-    };
-  }
-
-  const currentIds = new Set(
-    current?.source === "stripe"
-      ? live.gifts
-          .filter((g) => g.paymentIntent === current.id)
-          .map((g) => g.id)
-      : current?.id
-        ? [current.id]
-        : [],
-  );
-  const earlier = new Map<string, number>();
-  for (const gift of [...lake.gifts, ...live.gifts]) {
-    if (!currentIds.has(gift.id)) earlier.set(gift.id, gift.at);
-  }
-  const firstGift = Math.min(...earlier.values());
-
-  return {
-    mailSystem:
-      process.env.PLUNK_PUBLIC_KEY &&
-      !Number.isNaN(goLive) &&
-      firstGift >= goLive
-        ? "plunk"
-        : "hubspot",
-    donationNumber: earlier.size + 1,
-    isMonthlyDonor: !!current?.recurring || lake.monthly || live.monthly,
-  };
+  if (Number.isNaN(goLive)) return true;
+  // Stripe and iRaiser match emails exactly, while the data server ignores capitals.
+  const spellings = [...new Set([email.trim(), email.trim().toLowerCase()])];
+  const earlier = (
+    await Promise.all(
+      spellings.flatMap((spelling) => [
+        stripeGifts(stripe, spelling, current),
+        iraiserGifts(spelling, current),
+      ]),
+    )
+  ).flat();
+  return earlier.some((at) => at < goLive);
 }
